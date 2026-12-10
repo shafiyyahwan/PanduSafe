@@ -1,0 +1,98 @@
+# PanduSafe - Git Ignore
+
+# Environment Variables & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.json
+credentials.json
+
+# Python / Flask
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+env/
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+build/
+.coverage
+htmlcov/
+
+# Vue / Node.js / Vite
+node_modules/
+dist/
+dist-ssr/
+coverage/
+.vite/
+*.local
+*.tsbuildinfo
+.eslintcache
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# SQLite Database
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Machine Learning
+checkpoints/
+runs/
+wandb/
+tensorboard/
+*.h5
+*.keras
+*.tflite
+*.onnx
+*.pt
+*.pth
+datasets/
+data/raw/
+data/processed/
+
+# Temporary Files
+*.pid
+*.sock
+tmp/
+temp/
+cache/
+
+# Editor
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.sw?
+
+# Operating System
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Sensitive credentials
+.env
+.env.*
+serviceAccountKey.json
+*firebase-adminsdk*.json
+
+# Local database
+*.db
+*.db-shm
+*.db-wal
+
+serviceAccountKey.json
+*firebase-adminsdk*.json
+.env

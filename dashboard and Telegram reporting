@@ -1,0 +1,16 @@
+.gitignore
+backend/app.py
+backend/invite_test.py
+backend/telegram_activation.py
+dashboard/src/App.vue
+dashboard/src/assets/PanduSafe_logo_dark.png
+dashboard/src/assets/PanduSafe_logo_light.png
+dashboard/src/firebase.js
+dashboard/src/firebaseDatabase.js
+dashboard/src/firebaseTest.js
+dashboard/src/state/monitoring.js
+dashboard/src/views/AlertHistoryView.vue
+dashboard/src/views/EmergencyContactsView.vue
+dashboard/src/views/OverviewView.vue
+package-lock.json
+package.json
