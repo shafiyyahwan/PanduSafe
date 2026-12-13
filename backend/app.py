@@ -1,21 +1,14 @@
-
-import atexit
 import json
 import math
 import os
 import secrets
 import sqlite3
-import subprocess
-import sys
-import time
 
 from datetime import datetime
 from pathlib import Path
-from threading import Lock
 from zoneinfo import ZoneInfo
 from functools import wraps
 
-import requests
 import firebase_admin
 
 from firebase_admin import credentials, auth, db
@@ -23,8 +16,6 @@ from dotenv import load_dotenv
 from flask import Flask, jsonify, request, g
 from flask_cors import CORS
 
-from alert_manager import AlertManager
-from mqtt_service import start_mqtt
 from ai_report_service import generate_ai_response
 
 
@@ -36,23 +27,24 @@ BASE_DIR = Path(__file__).resolve().parent
 
 load_dotenv(BASE_DIR / '.env')
 
+from mqtt_service import (
+    start_mqtt,
+    publish_led_status,
+    get_led_status,
+)
+
 DATABASE = BASE_DIR / 'contacts.db'
 
 BOT_USERNAME = os.getenv(
     'TELEGRAM_BOT_USERNAME', ''
 ).lstrip('@')
 
-BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-
-DETECTION_API_KEY = os.getenv(
-    'DETECTION_API_KEY', ''
+# One physical Raspberry Pi during development.
+# Only its assigned Firebase user may read/control the LEDs.
+DEVICE_OWNER_UID = os.getenv('DEVICE_OWNER_UID', '').strip()
+ENABLE_DASHBOARD_LED_CONTROL = (
+    os.getenv('ENABLE_DASHBOARD_LED_CONTROL', 'false').lower() == 'true'
 )
-
-ENABLE_REAL_ALERTS = False
-ENABLE_SIMULATION_ALERTS = False
-
-ALERT_COOLDOWN_SECONDS = 300
-SIMULATION_STALE_SECONDS = 30
 
 MAX_CONTACTS = 3
 
@@ -96,33 +88,10 @@ CORS(
 
 
 # =====================================
-# MONITORING STATE
+# MQTT STATE
 # =====================================
 
-alert_lock = Lock()
-
-alert_manager = AlertManager(
-    warning_timeout=6,
-    recovery_time=3
-)
-
-current_alert_id = None
-last_critical_alert = None
-last_simulation_alert = None
-
-latest_prediction = 'Unknown'
-latest_latitude = None
-latest_longitude = None
-
-last_detection_at = None
-last_gps_at = None
-
-simulation_status = None
-simulation_last_at = None
-simulation_last_timestamp = None
-simulation_latitude = None
-simulation_longitude = None
-simulation_gps_at = None
+mqtt_client = None
 
 
 # =====================================
@@ -189,6 +158,9 @@ def restrict_shared_endpoints():
         or request.path == '/api/contacts'
         or request.path.startswith('/api/contacts/')
         or request.path == '/api/ai/chat'
+        or request.path == '/api/led/control'
+        or request.path == '/api/led/status'
+        or request.path == '/api/simulation/state'
     )
 
     if not allowed:
@@ -847,16 +819,61 @@ def get_alert_history():
 
 
 # =====================================
-# SIMULATION STATE
+# LED CONTROL AND HARDWARE STATUS
 # =====================================
 
-@app.post('/api/simulation/state')
-@require_auth
-def receive_simulation_state():
 
-    return jsonify({
-        'error': 'Backend simulation temporarily disabled'
-    }), 503
+def check_device_owner():
+    if not DEVICE_OWNER_UID:
+        return jsonify({'error': 'Device owner not configured'}), 503
+
+    if g.user_uid != DEVICE_OWNER_UID:
+        return jsonify({'error': 'Device access denied'}), 403
+
+    return None
+
+
+@app.post('/api/led/control')
+@app.post('/api/simulation/state')  # Temporary compatibility with existing dashboard.
+@require_auth
+def control_led():
+    denied = check_device_owner()
+    if denied is not None:
+        return denied
+
+    if not ENABLE_DASHBOARD_LED_CONTROL:
+        return jsonify({'error': 'Dashboard LED control disabled'}), 403
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Invalid request'}), 400
+
+    status = data.get('status')
+    if status not in ('Normal', 'Warning', 'Critical'):
+        return jsonify({'error': 'Invalid driver status'}), 400
+
+    if mqtt_client is None:
+        return jsonify({'error': 'MQTT client not started'}), 503
+
+    try:
+        publish_led_status(mqtt_client, status)
+    except (ConnectionError, RuntimeError) as error:
+        app.logger.warning('LED command failed: %s', error)
+        return jsonify({'error': 'MQTT command unavailable'}), 503
+
+    # Accepted for delivery, not proof that the physical LED is on.
+    return jsonify({'status': status, 'command_status': 'queued'}), 202
+
+
+@app.get('/api/led/status')
+@require_auth
+def read_led_status():
+    denied = check_device_owner()
+    if denied is not None:
+        return denied
+
+    # Returns reported hardware state, never the requested command.
+    return jsonify(get_led_status(mqtt_client))
 
 
 # =====================================
@@ -981,12 +998,19 @@ if __name__ == '__main__':
 
     init_db()
 
+    mqtt_client = start_mqtt()
+
     print('PanduSafe backend started.')
     print('Multi-user Emergency Contacts enabled.')
-    print('Telegram and MQTT temporarily disabled.')
+    print('MQTT enabled; Telegram delivery remains disabled.')
 
-    app.run(
-        host='127.0.0.1',
-        port=5001,
-        debug=False
-    )
+    try:
+        app.run(
+            host='127.0.0.1',
+            port=5001,
+            debug=False,
+            use_reloader=False
+        )
+    finally:
+        mqtt_client.disconnect()
+        mqtt_client.loop_stop()
