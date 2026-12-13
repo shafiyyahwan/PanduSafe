@@ -1,12 +1,17 @@
 <script setup>
-import { ref, nextTick } from 'vue'
-
+import { ref, nextTick, onUnmounted } from 'vue'
+import { onAuthStateChanged } from 'firebase/auth'
+import { auth } from '../firebase'
+import avatar from '../assets/pandusafe_logo_light.png'
 
 const isOpen = ref(false)
 const input = ref('')
 const messages = ref([])
 const chatBody = ref(null)
 const isLoading = ref(false)
+
+let sessionVersion = 0
+let controller = null
 
 const API_URL = 'http://127.0.0.1:5001/api/ai/chat'
 
@@ -15,6 +20,28 @@ const suggestions = [
   'Summarise my weekly driving report.',
   'When do drowsiness alerts occur most often?',
 ]
+
+function resetChat() {
+  sessionVersion++
+
+  controller?.abort()
+  controller = null
+
+  messages.value = []
+  input.value = ''
+  isLoading.value = false
+  isOpen.value = false
+}
+
+const unsubscribe = onAuthStateChanged(
+  auth,
+  () => resetChat()
+)
+
+onUnmounted(() => {
+  unsubscribe()
+  resetChat()
+})
 
 function toggleChat() {
   isOpen.value = !isOpen.value
@@ -33,7 +60,8 @@ async function scrollToBottom() {
   await nextTick()
 
   if (chatBody.value) {
-    chatBody.value.scrollTop = chatBody.value.scrollHeight
+    chatBody.value.scrollTop =
+      chatBody.value.scrollHeight
   }
 }
 
@@ -41,6 +69,15 @@ async function sendMessage(question = input.value) {
   const text = question.trim()
 
   if (!text || isLoading.value) return
+
+  const user = auth.currentUser
+
+  if (!user) return
+
+  const version = sessionVersion
+
+  const requestController = new AbortController()
+  controller = requestController
 
   messages.value.push({
     role: 'user',
@@ -53,47 +90,86 @@ async function sendMessage(question = input.value) {
   scrollToBottom()
 
   try {
+    const token = await user.getIdToken()
+
+    if (
+      version !== sessionVersion ||
+      auth.currentUser !== user
+    ) return
+
     const response = await fetch(API_URL, {
       method: 'POST',
+
       headers: {
         'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
       },
+
       body: JSON.stringify({
         message: text,
       }),
+
+      signal: requestController.signal,
     })
 
     const data = await response.json()
 
+    if (
+      version !== sessionVersion ||
+      auth.currentUser !== user
+    ) return
+
     if (!response.ok || !data.reply) {
-      throw new Error(data.error || 'Failed to get response')
+      throw new Error(
+        data.error || 'Failed to get response'
+      )
     }
 
     messages.value.push({
       role: 'assistant',
       text: data.reply,
     })
+
   } catch (error) {
+
+    if (
+      error.name === 'AbortError' ||
+      version !== sessionVersion ||
+      auth.currentUser !== user
+    ) return
+
     console.error('Pandu AI error:', error)
 
     messages.value.push({
       role: 'assistant',
       text: 'Sorry, Pandu AI is temporarily unavailable. Please try again later.',
     })
+
   } finally {
-    isLoading.value = false
-    scrollToBottom()
+
+    if (version === sessionVersion) {
+      isLoading.value = false
+      controller = null
+      scrollToBottom()
+    }
   }
 }
 </script>
 
 <template>
   <div class="pandu-chatbot">
+
     <!-- CHAT WINDOW -->
     <Transition name="chat-pop">
-      <section v-if="isOpen" class="chat-window" aria-label="Pandu AI assistant">
+      <section
+        v-if="isOpen"
+        class="chat-window"
+        aria-label="Pandu AI assistant"
+      >
+
         <!-- HEADER -->
         <header class="chat-header">
+
           <div class="chat-header-avatar">
             <img :src="avatar" alt="Pandu AI" />
           </div>
@@ -122,8 +198,12 @@ async function sendMessage(question = input.value) {
               stroke-linecap="round"
               stroke-linejoin="round"
             >
-              <path d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
-              <path d="m16 3 5 5M10 14l1-5 8-8 5 5-8 8-6 1" />
+              <path
+                d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"
+              />
+              <path
+                d="m16 3 5 5M10 14l1-5 8-8 5 5-8 8-6 1"
+              />
             </svg>
           </button>
 
@@ -143,26 +223,43 @@ async function sendMessage(question = input.value) {
               stroke="currentColor"
               stroke-width="1.8"
               stroke-linecap="round"
+              stroke-linejoin="round"
             >
               <path d="m6 6 12 12M18 6 6 18" />
             </svg>
           </button>
+
         </header>
 
         <!-- CHAT BODY -->
-        <div ref="chatBody" class="chat-body" aria-live="polite">
+        <div
+          ref="chatBody"
+          class="chat-body"
+          aria-live="polite"
+        >
+
           <!-- WELCOME SCREEN -->
-          <div v-if="!messages.length" class="chat-welcome">
+          <div
+            v-if="!messages.length"
+            class="chat-welcome"
+          >
             <div class="welcome-avatar">
               <img :src="avatar" alt="Pandu AI" />
             </div>
 
             <h2>Hello! I'm Pandu AI.</h2>
 
-            <p>Explore your alert history and gain insights into your drowsiness patterns.</p>
+            <p>
+              Explore your alert history and gain
+              insights into your drowsiness patterns.
+            </p>
 
+            <!-- SUGGESTED QUESTIONS -->
             <div class="chat-suggestions">
-              <span class="suggestion-label"> Suggested questions </span>
+
+              <span class="suggestion-label">
+                Suggested questions
+              </span>
 
               <button
                 v-for="question in suggestions"
@@ -180,7 +277,9 @@ async function sendMessage(question = input.value) {
                   stroke-width="1.7"
                   stroke-linejoin="round"
                 >
-                  <path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3Z" />
+                  <path
+                    d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3Z"
+                  />
                 </svg>
 
                 <span>{{ question }}</span>
@@ -197,7 +296,9 @@ async function sendMessage(question = input.value) {
                 >
                   <path d="m9 18 6-6-6-6" />
                 </svg>
+
               </button>
+
             </div>
           </div>
 
@@ -215,13 +316,17 @@ async function sendMessage(question = input.value) {
               alt="Pandu AI"
             />
 
-                        <div class="message-bubble">
+            <div class="message-bubble">
               {{ message.text }}
             </div>
+
           </div>
 
           <!-- AI LOADING -->
-          <div v-if="isLoading" class="chat-message assistant">
+          <div
+            v-if="isLoading"
+            class="chat-message assistant"
+          >
             <img
               :src="avatar"
               class="message-avatar"
@@ -235,13 +340,18 @@ async function sendMessage(question = input.value) {
                 <span></span>
               </div>
             </div>
+
           </div>
 
         </div>
 
         <!-- MESSAGE INPUT -->
         <footer class="chat-footer">
-          <form class="chat-input-form" @submit.prevent="sendMessage()">
+
+          <form
+            class="chat-input-form"
+            @submit.prevent="sendMessage()"
+          >
             <input
               v-model="input"
               type="text"
@@ -267,13 +377,17 @@ async function sendMessage(question = input.value) {
                 stroke-linecap="round"
                 stroke-linejoin="round"
               >
-                <path d="m22 2-7 20-4-9-9-4 20-7ZM22 2 11 13" />
+                <path
+                  d="m22 2-7 20-4-9-9-4 20-7ZM22 2 11 13"
+                />
               </svg>
             </button>
+
           </form>
 
-          <p class="chat-disclaimer">AI insights may be inaccurate. Use only when parked safely.</p>
+
         </footer>
+
       </section>
     </Transition>
 
@@ -300,8 +414,14 @@ async function sendMessage(question = input.value) {
         <path d="m6 6 12 12M18 6 6 18" />
       </svg>
 
-      <img v-else :src="avatar" alt="Pandu AI" />
+      <img
+        v-else
+        :src="avatar"
+        alt="Pandu AI"
+      />
+
     </button>
+
   </div>
 </template>
 
@@ -424,6 +544,11 @@ async function sendMessage(question = input.value) {
 
 .chat-icon-button:hover {
   background: rgba(255, 255, 255, 0.18);
+}
+
+.chat-icon-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* CHAT BODY */
@@ -618,40 +743,6 @@ async function sendMessage(question = input.value) {
   line-height: 1.5;
 }
 
-/* ANIMATION */
-
-.chat-pop-enter-active,
-.chat-pop-leave-active {
-  transition:
-    opacity 0.2s ease,
-    transform 0.2s ease;
-}
-
-.chat-pop-enter-from,
-.chat-pop-leave-to {
-  opacity: 0;
-  transform: translateY(12px) scale(0.98);
-}
-
-/* MOBILE */
-
-@media (max-width: 480px) {
-  .pandu-chatbot {
-    right: 14px;
-    bottom: 14px;
-  }
-
-  .chat-window {
-    width: calc(100vw - 28px);
-    bottom: 72px;
-    max-height: calc(100dvh - 105px);
-  }
-
-  .chat-launcher {
-    width: 56px;
-    height: 56px;
-  }
-}
 /* AI LOADING INDICATOR */
 
 .typing-indicator {
@@ -689,8 +780,38 @@ async function sendMessage(question = input.value) {
   }
 }
 
-.chat-icon-button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
+/* ANIMATION */
+
+.chat-pop-enter-active,
+.chat-pop-leave-active {
+  transition:
+    opacity 0.2s ease,
+    transform 0.2s ease;
+}
+
+.chat-pop-enter-from,
+.chat-pop-leave-to {
+  opacity: 0;
+  transform: translateY(12px) scale(0.98);
+}
+
+/* MOBILE */
+
+@media (max-width: 480px) {
+  .pandu-chatbot {
+    right: 14px;
+    bottom: 14px;
+  }
+
+  .chat-window {
+    width: calc(100vw - 28px);
+    bottom: 72px;
+    max-height: calc(100dvh - 105px);
+  }
+
+  .chat-launcher {
+    width: 56px;
+    height: 56px;
+  }
 }
 </style>

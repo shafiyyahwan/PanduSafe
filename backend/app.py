@@ -18,7 +18,7 @@ from functools import wraps
 import requests
 import firebase_admin
 
-from firebase_admin import credentials, auth
+from firebase_admin import credentials, auth, db
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request, g
 from flask_cors import CORS
@@ -74,7 +74,10 @@ except ValueError:
         str(credential_path)
     )
 
-    firebase_admin.initialize_app(cred)
+    firebase_admin.initialize_app(
+        cred,
+        {'databaseURL': os.getenv('FIREBASE_DATABASE_URL')}
+    )
 
 
 # =====================================
@@ -185,6 +188,7 @@ def restrict_shared_endpoints():
         request.path == '/api/health'
         or request.path == '/api/contacts'
         or request.path.startswith('/api/contacts/')
+        or request.path == '/api/ai/chat'
     )
 
     if not allowed:
@@ -194,7 +198,6 @@ def restrict_shared_endpoints():
                 'multi-user migration'
             )
         }), 503
-
 
 # =====================================
 # DATABASE
@@ -760,13 +763,57 @@ def close_alert_episode(alert_id, result):
 @app.post('/api/ai/chat')
 @require_auth
 def ai_chat():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Invalid request'}), 400
+    question = data.get('message', '')
+    if not isinstance(question, str) or not question.strip() or len(question) > 1000:
+        return jsonify({'error': 'Invalid message'}), 400
 
-    return jsonify({
-        'error': (
-            'Pandu AI is temporarily unavailable '
-            'during multi-user migration.'
-        )
-    }), 503
+    # Demo only: accept predefined questions, not personal information.
+    questions = {
+        'How many alerts were recorded today?',
+        'Summarise my weekly driving report.',
+        'When do drowsiness alerts occur most often?',
+        'How many alerts were recorded in total?',
+        'How many critical alerts were recorded in the last 30 days?',
+        'What was my longest recorded alert?'
+    }
+    question = question.strip()
+
+    try:
+        records = db.reference(f'users/{g.user_uid}/alertHistory').get() or {}
+        alerts = []
+        if isinstance(records, dict):
+            for key, record in records.items():
+                if not key.startswith('demo_alert_') or not isinstance(record, dict):
+                    continue
+                if record.get('simulated') is not True or record.get('status') not in ('Warning', 'Critical'):
+                    continue
+                try:
+                    timestamp = datetime.fromisoformat(record['timestamp'].replace('Z', '+00:00'))
+                    if timestamp.tzinfo is None:
+                        continue
+                    timestamp = timestamp.astimezone(ZoneInfo('Asia/Kuala_Lumpur'))
+                    duration = float(record['duration'])
+                    if not math.isfinite(duration) or duration < 0:
+                        continue
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    continue
+                alerts.append({'date': timestamp.strftime('%Y-%m-%d'),
+                               'time': timestamp.strftime('%H:%M:%S'),
+                               'status': record['status'], 'duration': duration,
+                               'simulated': True})
+        if not alerts:
+            return jsonify({'reply': 'No seeded simulated alert records are available for analysis yet.'})
+        alerts.sort(key=lambda item: (item['date'], item['time']), reverse=True)
+        reply = generate_ai_response(question, alerts)
+        if not reply:
+            return jsonify({'error': 'AI returned an empty response'}), 502
+        return jsonify({'reply': reply})
+    except Exception as error:
+        app.logger.error('Pandu AI error: %s', type(error).__name__)
+        return jsonify({'error': 'Unable to generate AI response'}), 500
 
 
 # =====================================

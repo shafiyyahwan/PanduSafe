@@ -73,6 +73,11 @@ async function login() {
 
       </form>
 
+      <div class="auth-switch">
+  Don't have an account?
+  <RouterLink to="/register">Sign up</RouterLink>
+</div>
+
       <div class="login-footer">
         PanduSafe · Intelligent Driver Monitoring
       </div>
@@ -178,5 +183,21 @@ button:disabled {
   font-size: 11px;
   color: #94a3b8;
   text-align: center;
+}
+.auth-switch {
+  margin-top: 20px;
+  text-align: center;
+  font-size: 13px;
+  color: #64748b;
+}
+
+.auth-switch a {
+  color: #2563eb;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.auth-switch a:hover {
+  text-decoration: underline;
 }
 </style>
