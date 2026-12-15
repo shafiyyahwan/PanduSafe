@@ -2,10 +2,12 @@ import {
   ref as dbRef,
   set,
   remove,
-  onValue
+  onValue,
+  serverTimestamp
 } from 'firebase/database'
 
 import { database, auth } from './firebase'
+
 
 // Get current user's database path
 function getUserPath(path) {
@@ -30,7 +32,7 @@ export function updateDriverStatus(data) {
     longitude: data.longitude ?? null,
     gps_simulated: Boolean(data.gps_simulated),
     simulated: true,
-    lastUpdated: Date.now()
+    lastUpdated: serverTimestamp()
   })
 }
 

@@ -1,8 +1,9 @@
-import json
 import math
 import os
-import secrets
-import sqlite3
+import subprocess
+import sys
+import time
+from threading import Lock
 
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +17,6 @@ from dotenv import load_dotenv
 from flask import Flask, jsonify, request, g
 from flask_cors import CORS
 
-from ai_report_service import generate_ai_response
 
 
 # =====================================
@@ -27,13 +27,16 @@ BASE_DIR = Path(__file__).resolve().parent
 
 load_dotenv(BASE_DIR / '.env')
 
-from mqtt_service import (
+from backend.services.ai_report_service import generate_ai_response
+from backend.services.camera_service import start_camera_tunnel, stop_camera_tunnel
+from backend.services import contact_service as contacts
+from backend.services import telegram_service
+
+from backend.services.mqtt_service import (
     start_mqtt,
     publish_led_status,
     get_led_status,
 )
-
-DATABASE = BASE_DIR / 'contacts.db'
 
 BOT_USERNAME = os.getenv(
     'TELEGRAM_BOT_USERNAME', ''
@@ -45,8 +48,6 @@ DEVICE_OWNER_UID = os.getenv('DEVICE_OWNER_UID', '').strip()
 ENABLE_DASHBOARD_LED_CONTROL = (
     os.getenv('ENABLE_DASHBOARD_LED_CONTROL', 'false').lower() == 'true'
 )
-
-MAX_CONTACTS = 3
 
 
 # =====================================
@@ -92,6 +93,8 @@ CORS(
 # =====================================
 
 mqtt_client = None
+_notification_lock = Lock()
+_last_notification = {}
 
 
 # =====================================
@@ -161,6 +164,7 @@ def restrict_shared_endpoints():
         or request.path == '/api/led/control'
         or request.path == '/api/led/status'
         or request.path == '/api/simulation/state'
+        or request.path == '/api/simulation/critical'
     )
 
     if not allowed:
@@ -170,126 +174,6 @@ def restrict_shared_endpoints():
                 'multi-user migration'
             )
         }), 503
-
-# =====================================
-# DATABASE
-# =====================================
-
-def get_db():
-
-    conn = sqlite3.connect(
-        DATABASE,
-        timeout=10
-    )
-
-    conn.row_factory = sqlite3.Row
-
-    return conn
-
-
-def local_timestamp():
-
-    return datetime.now(
-        ZoneInfo('Asia/Kuala_Lumpur')
-    ).isoformat(timespec='seconds')
-
-
-def init_db():
-
-    with get_db() as conn:
-
-        conn.execute('''
-            CREATE TABLE IF NOT EXISTS contacts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_uid TEXT NOT NULL,
-                name TEXT NOT NULL,
-                relationship TEXT,
-                phone TEXT NOT NULL,
-                invite_code TEXT UNIQUE NOT NULL,
-                telegram_chat_id TEXT,
-                status TEXT NOT NULL DEFAULT 'Pending',
-                sharing_enabled INTEGER NOT NULL DEFAULT 0
-            )
-        ''')
-
-        conn.execute('''
-            CREATE TABLE IF NOT EXISTS alert_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                status TEXT NOT NULL,
-                indicators TEXT,
-                latitude REAL,
-                longitude REAL,
-                notification_status TEXT
-                    DEFAULT 'not_applicable'
-            )
-        ''')
-
-        # Update existing contacts database
-
-        contact_columns = {
-            row['name']
-            for row in conn.execute(
-                'PRAGMA table_info(contacts)'
-            )
-        }
-
-        if 'user_uid' not in contact_columns:
-
-            conn.execute('''
-                ALTER TABLE contacts
-                ADD COLUMN user_uid TEXT
-            ''')
-
-        if 'sharing_enabled' not in contact_columns:
-
-            conn.execute('''
-                ALTER TABLE contacts
-                ADD COLUMN sharing_enabled
-                INTEGER NOT NULL DEFAULT 0
-            ''')
-
-        conn.execute('''
-            CREATE INDEX IF NOT EXISTS
-            idx_contacts_user_uid
-            ON contacts(user_uid)
-        ''')
-
-        # Disable sharing for legacy contacts
-        # without an assigned owner.
-
-        conn.execute('''
-            UPDATE contacts
-            SET sharing_enabled = 0
-            WHERE user_uid IS NULL
-               OR user_uid = ''
-        ''')
-
-        # Update existing alert history database
-
-        existing = {
-            row['name']
-            for row in conn.execute(
-                'PRAGMA table_info(alert_history)'
-            )
-        }
-
-        for column, data_type in {
-            'end_time': 'TEXT',
-            'duration': 'REAL',
-            'warning_duration': 'REAL',
-            'critical_duration': 'REAL'
-        }.items():
-
-            if column not in existing:
-
-                conn.execute(
-                    f'ALTER TABLE alert_history '
-                    f'ADD COLUMN {column} {data_type}'
-                )
-
-    print('Database initialised successfully.')
-
 
 # =====================================
 # HEALTH CHECK
@@ -337,395 +221,70 @@ def validate_contact(data):
 
 
 # =====================================
-# LIST EMERGENCY CONTACTS
+# EMERGENCY CONTACTS (FIREBASE)
 # =====================================
+
+@app.errorhandler(contacts.ContactError)
+def contact_error(error):
+    return jsonify({'error': str(error)}), error.status
+
 
 @app.get('/api/contacts')
 @require_auth
 def list_contacts():
+    return jsonify(contacts.list_for_user(g.user_uid))
 
-    uid = g.user_uid
-
-    with get_db() as conn:
-
-        rows = conn.execute('''
-            SELECT
-                id,
-                name,
-                relationship,
-                status,
-                sharing_enabled
-            FROM contacts
-            WHERE user_uid = ?
-            ORDER BY id DESC
-        ''', (uid,)).fetchall()
-
-    return jsonify([
-        dict(row) for row in rows
-    ])
-
-
-# =====================================
-# ADD EMERGENCY CONTACT
-# =====================================
 
 @app.post('/api/contacts')
 @require_auth
 def add_contact():
-
-    uid = g.user_uid
-
-    data = request.get_json(silent=True)
-
-    name, relationship, error = validate_contact(data)
-
+    name, relationship, error = validate_contact(request.get_json(silent=True))
     if error:
-        return jsonify({
-            'error': error
-        }), 400
-
+        return jsonify({'error': error}), 400
     if not BOT_USERNAME:
-        return jsonify({
-            'error': 'Bot username is not configured'
-        }), 500
+        return jsonify({'error': 'Bot username is not configured'}), 500
+    row, code = contacts.create_contact(g.user_uid, name, relationship)
+    return jsonify({**row, 'invite_link': f'https://t.me/{BOT_USERNAME}?start={code}'}), 201
 
-    with get_db() as conn:
-
-        conn.execute('BEGIN IMMEDIATE')
-
-        count = conn.execute('''
-            SELECT COUNT(*)
-            FROM contacts
-            WHERE user_uid = ?
-        ''', (uid,)).fetchone()[0]
-
-        if count >= MAX_CONTACTS:
-
-            return jsonify({
-                'error': 'Maximum 3 contacts allowed'
-            }), 400
-
-        invite_code = secrets.token_urlsafe(24)
-
-        cursor = conn.execute('''
-            INSERT INTO contacts (
-                user_uid,
-                name,
-                relationship,
-                phone,
-                invite_code,
-                status,
-                sharing_enabled
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            uid,
-            name,
-            relationship,
-            '',
-            invite_code,
-            'Pending',
-            0
-        ))
-
-        contact_id = cursor.lastrowid
-
-    return jsonify({
-        'id': contact_id,
-        'name': name,
-        'relationship': relationship,
-        'status': 'Pending',
-        'sharing_enabled': 0,
-        'invite_link': (
-            f'https://t.me/{BOT_USERNAME}'
-            f'?start={invite_code}'
-        )
-    }), 201
-
-
-# =====================================
-# UPDATE EMERGENCY CONTACT
-# =====================================
 
 @app.put('/api/contacts/<int:contact_id>')
 @require_auth
 def update_contact(contact_id):
-
-    uid = g.user_uid
-
-    data = request.get_json(silent=True)
-
-    name, relationship, error = validate_contact(data)
-
+    name, relationship, error = validate_contact(request.get_json(silent=True))
     if error:
+        return jsonify({'error': error}), 400
+    contacts.update_contact(g.user_uid, contact_id, name, relationship)
+    return jsonify({'message': 'Contact updated'})
 
-        return jsonify({
-            'error': error
-        }), 400
-
-    with get_db() as conn:
-
-        cursor = conn.execute('''
-            UPDATE contacts
-            SET name = ?,
-                relationship = ?
-            WHERE id = ?
-              AND user_uid = ?
-        ''', (
-            name,
-            relationship,
-            contact_id,
-            uid
-        ))
-
-        if cursor.rowcount == 0:
-
-            return jsonify({
-                'error': 'Contact not found'
-            }), 404
-
-    return jsonify({
-        'message': 'Contact updated'
-    })
-
-
-# =====================================
-# ALERT SHARING
-# =====================================
 
 @app.patch('/api/contacts/<int:contact_id>/sharing')
 @require_auth
 def update_contact_sharing(contact_id):
-
-    uid = g.user_uid
-
     data = request.get_json(silent=True)
-
     if not isinstance(data, dict):
-
-        return jsonify({
-            'error': 'Invalid request'
-        }), 400
-
+        return jsonify({'error': 'Invalid request'}), 400
     if type(data.get('enabled')) is not bool:
+        return jsonify({'error': 'enabled must be true or false'}), 400
+    event = contacts.set_sharing(g.user_uid, contact_id, data['enabled'])
+    notice = telegram_service.contact_update(*event) if event else 'unchanged'
+    return jsonify({'message': 'Alert sharing updated', 'sharing_enabled': data['enabled'], 'notification_status': notice})
 
-        return jsonify({
-            'error': 'enabled must be true or false'
-        }), 400
-
-    with get_db() as conn:
-
-        conn.execute('BEGIN IMMEDIATE')
-
-        contact = conn.execute('''
-            SELECT status
-            FROM contacts
-            WHERE id = ?
-              AND user_uid = ?
-        ''', (
-            contact_id,
-            uid
-        )).fetchone()
-
-        if contact is None:
-
-            return jsonify({
-                'error': 'Contact not found'
-            }), 404
-
-        if contact['status'] != 'Active':
-
-            return jsonify({
-                'error': (
-                    'Only Active contacts '
-                    'can change sharing'
-                )
-            }), 400
-
-        conn.execute('''
-            UPDATE contacts
-            SET sharing_enabled = ?
-            WHERE id = ?
-              AND user_uid = ?
-        ''', (
-            int(data['enabled']),
-            contact_id,
-            uid
-        ))
-
-    return jsonify({
-        'message': 'Alert sharing updated',
-        'sharing_enabled': data['enabled']
-    })
-
-
-# =====================================
-# REMOVE EMERGENCY CONTACT
-# =====================================
 
 @app.delete('/api/contacts/<int:contact_id>')
 @require_auth
 def remove_contact(contact_id):
+    removed = contacts.remove_contact(g.user_uid, contact_id)
+    notice = telegram_service.contact_update(removed, 'removed')
+    return jsonify({'message': 'Contact removed', 'notification_status': notice})
 
-    uid = g.user_uid
-
-    with get_db() as conn:
-
-        cursor = conn.execute('''
-            DELETE FROM contacts
-            WHERE id = ?
-              AND user_uid = ?
-        ''', (
-            contact_id,
-            uid
-        ))
-
-        if cursor.rowcount == 0:
-
-            return jsonify({
-                'error': 'Contact not found'
-            }), 404
-
-    return jsonify({
-        'message': 'Contact removed',
-        'notification_status': 'delivery_disabled'
-    })
-
-
-# =====================================
-# TELEGRAM INVITATION
-# =====================================
 
 @app.get('/api/contacts/<int:contact_id>/invite')
 @require_auth
 def get_contact_invite(contact_id):
-
-    uid = g.user_uid
-
-    with get_db() as conn:
-
-        row = conn.execute('''
-            SELECT
-                invite_code,
-                status
-            FROM contacts
-            WHERE id = ?
-              AND user_uid = ?
-        ''', (
-            contact_id,
-            uid
-        )).fetchone()
-
-    if row is None:
-
-        return jsonify({
-            'error': 'Contact not found'
-        }), 404
-
-    if row['status'] == 'Active':
-
-        return jsonify({
-            'error': 'Contact already activated'
-        }), 400
-
     if not BOT_USERNAME:
-
-        return jsonify({
-            'error': 'Bot username not configured'
-        }), 500
-
-    return jsonify({
-        'invite_link': (
-            f'https://t.me/{BOT_USERNAME}'
-            f'?start={row["invite_code"]}'
-        )
-    })
-
-
-# =====================================
-# ALERT EPISODE
-# =====================================
-
-def start_alert_episode(
-    indicators,
-    latitude,
-    longitude
-):
-
-    with get_db() as conn:
-
-        cursor = conn.execute('''
-            INSERT INTO alert_history (
-                timestamp,
-                status,
-                indicators,
-                latitude,
-                longitude,
-                notification_status
-            )
-            VALUES (
-                ?,
-                'Warning',
-                ?,
-                ?,
-                ?,
-                'not_applicable'
-            )
-        ''', (
-            local_timestamp(),
-            json.dumps(indicators),
-            latitude,
-            longitude
-        ))
-
-        return cursor.lastrowid
-
-
-def escalate_alert_episode(
-    alert_id,
-    indicators,
-    latitude,
-    longitude,
-    notification_status
-):
-
-    with get_db() as conn:
-
-        conn.execute('''
-            UPDATE alert_history
-            SET status = 'Critical',
-                notification_status = ?,
-                indicators = ?,
-                latitude = COALESCE(?, latitude),
-                longitude = COALESCE(?, longitude)
-            WHERE id = ?
-        ''', (
-            notification_status,
-            json.dumps(indicators),
-            latitude,
-            longitude,
-            alert_id
-        ))
-
-
-def close_alert_episode(alert_id, result):
-
-    with get_db() as conn:
-
-        conn.execute('''
-            UPDATE alert_history
-            SET end_time = ?,
-                duration = ?,
-                warning_duration = ?,
-                critical_duration = ?
-            WHERE id = ?
-        ''', (
-            local_timestamp(),
-            result['duration'],
-            result['warning_duration'],
-            result['critical_duration'],
-            alert_id
-        ))
+        return jsonify({'error': 'Bot username not configured'}), 500
+    code = contacts.get_invite(g.user_uid, contact_id)
+    return jsonify({'invite_link': f'https://t.me/{BOT_USERNAME}?start={code}'})
 
 
 # =====================================
@@ -883,10 +442,27 @@ def read_led_status():
 @app.post('/api/simulation/critical')
 @require_auth
 def simulated_critical():
+    if os.getenv('ENABLE_SIMULATION_ALERTS', 'false').strip().lower() != 'true':
+        return jsonify({'error': 'Manual alerts are disabled'}), 403
+    if not os.getenv('TELEGRAM_BOT_TOKEN', '').strip():
+        return jsonify({'error': 'Telegram token missing'}), 503
 
-    return jsonify({
-        'error': 'Telegram simulation temporarily disabled'
-    }), 503
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get('status') != 'Critical':
+        return jsonify({'error': 'Invalid alert status'}), 400
+
+    uid = g.user_uid
+    with _notification_lock:
+        now = time.monotonic()
+        if uid in _last_notification and now - _last_notification[uid] < 30:
+            return jsonify({'error': 'Please wait 30 seconds between alerts'}), 429
+        _last_notification[uid] = now
+
+    try:
+        return jsonify(telegram_service.send_critical_alert(uid, manual=True))
+    except Exception as error:
+        app.logger.warning('Telegram delivery failed: %s', type(error).__name__)
+        return jsonify({'error': 'Telegram delivery unavailable'}), 503
 
 
 # =====================================
@@ -905,89 +481,29 @@ def receive_detection():
 
 
 # =====================================
-# TELEGRAM MESSAGE
-# =====================================
-
-def build_critical_message(
-    indicators=None,
-    latitude=None,
-    longitude=None
-):
-
-    now = datetime.now(
-        ZoneInfo('Asia/Kuala_Lumpur')
-    )
-
-    message = (
-        '🚨 PANDUSAFE EMERGENCY ALERT\n\n'
-        'Severe signs of driver drowsiness '
-        'have been detected.\n\n'
-        f'📅 Date: {now:%d %B %Y}\n'
-        f'🕒 Time: {now:%I:%M %p}\n\n'
-        '📍 DRIVER LOCATION\n'
-    )
-
-    if latitude is not None and longitude is not None:
-
-        message += (
-            f'Latitude: {latitude:.5f}\n'
-            f'Longitude: {longitude:.5f}\n'
-            f'https://www.google.com/maps'
-            f'?q={latitude},{longitude}\n'
-        )
-
-    else:
-
-        message += 'GPS location unavailable.\n'
-
-    message += (
-        '\nPlease check on the driver safely. '
-        'The driver should pull over safely '
-        'before responding.\n\n'
-        'Automated notification from PanduSafe.'
-    )
-
-    return message
-
-
-# =====================================
-# TELEGRAM DELIVERY
-# =====================================
-
-def send_to_active_contacts(message):
-
-    # Disabled until Telegram recipients
-    # are securely associated with each driver.
-
-    return {
-        'status': 'delivery_disabled',
-        'sent': 0
-    }
-
-
-def send_critical_alert(
-    indicators,
-    latitude=None,
-    longitude=None
-):
-
-    return {
-        'status': 'delivery_disabled',
-        'sent': 0
-    }
-
-
-# =====================================
 # TELEGRAM LISTENER
 # =====================================
 
 def start_telegram_listener():
+    if not os.getenv('TELEGRAM_BOT_TOKEN', '').strip():
+        print('[TELEGRAM] Token missing; listener not started.')
+        return None
+    process = subprocess.Popen(
+        [sys.executable, '-u', '-m', 'backend.services.telegram_bot'],
+        cwd=str(BASE_DIR.parent)
+    )
+    print('[TELEGRAM] Listener process started.')
+    return process
 
-    # Disabled during multi-user migration.
 
-    print('Telegram listener temporarily disabled.')
-
-    return None
+def stop_telegram_listener(process):
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 # =====================================
@@ -995,22 +511,17 @@ def start_telegram_listener():
 # =====================================
 
 if __name__ == '__main__':
-
-    init_db()
-
-    mqtt_client = start_mqtt()
-
-    print('PanduSafe backend started.')
-    print('Multi-user Emergency Contacts enabled.')
-    print('MQTT enabled; Telegram delivery remains disabled.')
-
+    mqtt_client = None
+    telegram_process = None
     try:
-        app.run(
-            host='127.0.0.1',
-            port=5001,
-            debug=False,
-            use_reloader=False
-        )
+        mqtt_client = start_mqtt()
+        start_camera_tunnel()
+        telegram_process = start_telegram_listener()
+        print('PanduSafe backend started.')
+        app.run(host='127.0.0.1', port=5001, debug=False, use_reloader=False)
     finally:
-        mqtt_client.disconnect()
-        mqtt_client.loop_stop()
+        stop_telegram_listener(telegram_process)
+        stop_camera_tunnel()
+        if mqtt_client is not None:
+            mqtt_client.disconnect()
+            mqtt_client.loop_stop()

@@ -102,7 +102,7 @@ onBeforeUnmount(() => {
     <div class="left-stack">
 
       <!-- CAMERA FEED -->
-      <section class="camera-card" aria-label="Camera feed">
+      <section class="camera-card" :class="{ 'camera-live': cameraOn }" aria-label="Camera feed">
         <div class="camera-top">
           <span class="camera-badge">
             <span
@@ -159,13 +159,6 @@ onBeforeUnmount(() => {
           Stop Camera
         </button>
 
-        <div class="camera-bottom">
-          <span>IR night-vision · Raspberry Pi 5</span>
-
-          <span>
-            {{ cameraOn ? 'Live camera feed' : 'No active feed' }}
-          </span>
-        </div>
       </section>
 
       <!-- RECENT ALERTS -->
@@ -435,6 +428,56 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* FULL-BLEED LIVE CAMERA */
+.camera-card.camera-live {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.camera-card.camera-live .video-feed {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border-radius: 0;
+  object-fit: cover;
+  object-position: center;
+  display: block;
+  z-index: 0;
+}
+
+.camera-card.camera-live .camera-top {
+  position: absolute;
+  left: 0;
+  right: 0;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 12px 16px;
+  z-index: 1;
+  color: #fff;
+}
+
+.camera-card.camera-live .camera-top {
+  top: 0;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.65), transparent);
+}
+
+
+.camera-card.camera-live .stop-camera {
+  position: absolute;
+  bottom: 48px;
+  left: 50%;
+  right: auto;
+  top: auto;
+  transform: translateX(-50%);
+  z-index: 2;
+}
+
+
 /* DEVICE GRID */
 .device-grid {
   display: grid;

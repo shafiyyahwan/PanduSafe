@@ -1,3 +1,4 @@
+
 import { ref, computed } from 'vue'
 import { auth } from '../firebase'
 
@@ -11,6 +12,9 @@ import {
 // =====================================
 // CONFIGURATION
 // =====================================
+
+const DRIVER_HEARTBEAT_INTERVAL = 5000
+let driverHeartbeatTimer = null
 
 let activeUid = null
 let sessionVersion = 0
@@ -246,7 +250,6 @@ function normaliseFirebaseAlert(record) {
 }
 
 function startFirebaseAlertListener() {
-
   if (
     unsubscribeAlertHistory ||
     !hasActiveSession()
@@ -257,7 +260,6 @@ function startFirebaseAlertListener() {
 
   unsubscribeAlertHistory = listenToAlertHistory(
     records => {
-
       if (!isCurrentSession(uid, version)) return
 
       simulationAlerts.value =
@@ -265,7 +267,6 @@ function startFirebaseAlertListener() {
     },
 
     error => {
-
       if (sessionVersion !== version) return
 
       console.error(
@@ -279,7 +280,6 @@ function startFirebaseAlertListener() {
 }
 
 async function syncAlertToFirebase(alert) {
-
   if (!hasActiveSession()) return
 
   try {
@@ -301,7 +301,6 @@ let currentEpisode = null
 let warningTimer = null
 
 function cancelWarningTimer() {
-
   if (warningTimer !== null) {
     clearTimeout(warningTimer)
     warningTimer = null
@@ -309,11 +308,9 @@ function cancelWarningTimer() {
 }
 
 function startWarningTimer() {
-
   cancelWarningTimer()
 
   warningTimer = setTimeout(() => {
-
     warningTimer = null
 
     if (
@@ -327,7 +324,6 @@ function startWarningTimer() {
 }
 
 function startEpisode() {
-
   const now = new Date()
   const timestamp = Date.now()
 
@@ -352,7 +348,6 @@ function startEpisode() {
 }
 
 function escalateEpisode() {
-
   if (
     !currentEpisode ||
     currentEpisode.status === 'Critical'
@@ -363,7 +358,6 @@ function escalateEpisode() {
 }
 
 function finishEpisode() {
-
   if (!currentEpisode) return
 
   const finishedAt = Date.now()
@@ -437,26 +431,68 @@ function finishEpisode() {
 // =====================================
 
 async function notifySimulatedCritical() {
+  if (!hasActiveSession() || !simulationMode.value) return
 
-  if (!hasActiveSession()) return
+  const uid = activeUid
+  const version = sessionVersion
 
   simulationNotification.value = {
-    status: 'warning',
-    message: 'Telegram integration temporarily unavailable.'
+    status: 'loading',
+    message: 'Sending emergency notification...'
+  }
+
+  try {
+    const data = await ledRequest(
+      '/simulation/critical',
+      uid,
+      version,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          status: 'Critical'
+        })
+      },
+      35000
+    )
+
+    if (!isCurrentSession(uid, version)) return
+
+    simulationNotification.value = {
+      status: data.sent > 0 && !data.failed
+        ? 'success'
+        : 'warning',
+
+      message: data.status === 'no_contacts'
+        ? 'No active test contact with sharing enabled.'
+        : `Notifications sent: ${data.sent ?? 0}, failed: ${data.failed ?? 0}.`
+    }
+
+  } catch (error) {
+    if (!isCurrentSession(uid, version)) return
+
+    simulationNotification.value = {
+      status: 'error',
+      message: error.message
+    }
+
+    console.error(
+      'Telegram notification failed:',
+      error
+    )
   }
 }
 
 // =====================================
-// AUTHENTICATED LED API
+// AUTHENTICATED API
 // =====================================
 
 async function ledRequest(
   path,
   uid,
   version,
-  options = {}
+  options = {},
+  timeoutMs = 5000
 ) {
-
   if (!isCurrentSession(uid, version)) {
     throw new Error('Session changed')
   }
@@ -478,7 +514,7 @@ async function ledRequest(
         Authorization: `Bearer ${token}`
       },
 
-      signal: AbortSignal.timeout(5000)
+      signal: AbortSignal.timeout(timeoutMs)
     }
   )
 
@@ -488,7 +524,7 @@ async function ledRequest(
   if (!response.ok) {
     throw new Error(
       data.error ||
-      `LED request failed: HTTP ${response.status}`
+      `API request failed: HTTP ${response.status}`
     )
   }
 
@@ -500,7 +536,6 @@ async function ledRequest(
 // =====================================
 
 export async function refreshLedStatus() {
-
   if (!hasActiveSession()) return
 
   const uid = activeUid
@@ -511,7 +546,6 @@ export async function refreshLedStatus() {
   ledPollInFlight = version
 
   try {
-
     const data = await ledRequest(
       '/led/status',
       uid,
@@ -538,14 +572,12 @@ export async function refreshLedStatus() {
     ledStatusError.value = ''
 
   } catch (error) {
-
     if (!isCurrentSession(uid, version)) return
 
     ledStatus.value = emptyLedStatus()
     ledStatusError.value = error.message
 
   } finally {
-
     if (ledPollInFlight === version) {
       ledPollInFlight = null
     }
@@ -557,7 +589,6 @@ export async function refreshLedStatus() {
 // =====================================
 
 function syncLedControl() {
-
   if (
     !hasActiveSession() ||
     !simulationMode.value
@@ -570,7 +601,6 @@ function syncLedControl() {
   ledControlError.value = ''
 
   ledCommandQueue = ledCommandQueue.then(async () => {
-
     if (
       !isCurrentSession(uid, version) ||
       !simulationMode.value ||
@@ -578,7 +608,6 @@ function syncLedControl() {
     ) return
 
     try {
-
       await ledRequest(
         '/led/control',
         uid,
@@ -599,7 +628,6 @@ function syncLedControl() {
       void refreshLedStatus()
 
     } catch (error) {
-
       if (!isCurrentSession(uid, version)) return
 
       ledControlError.value = error.message
@@ -617,7 +645,6 @@ function syncLedControl() {
 // =====================================
 
 export function setMode(next) {
-
   if (!hasActiveSession()) return
 
   if (
@@ -625,7 +652,6 @@ export function setMode(next) {
   ) return
 
   if (!simulationMode.value) {
-
     simulationMode.value = true
     mode.value = 'Normal'
     warningLevel.value = 0
@@ -641,7 +667,6 @@ export function setMode(next) {
     previous === 'Normal' &&
     next === 'Warning'
   ) {
-
     startEpisode()
 
     simulationNotification.value = {
@@ -666,7 +691,6 @@ export function setMode(next) {
     previous === 'Warning' &&
     next === 'Critical'
   ) {
-
     cancelWarningTimer()
     escalateEpisode()
 
@@ -689,7 +713,6 @@ export function setMode(next) {
       previous === 'Critical'
     )
   ) {
-
     cancelWarningTimer()
     finishEpisode()
 
@@ -713,18 +736,15 @@ export function setMode(next) {
 // =====================================
 
 export async function clearSimulationHistory() {
-
   if (
     !hasActiveSession() ||
     !simulationMode.value
   ) return
 
   try {
-
     await clearFirebaseAlertHistory()
 
   } catch (error) {
-
     console.error(
       'Firebase clear history failed:',
       error
@@ -749,7 +769,6 @@ export async function refreshAlertHistory() {
 // =====================================
 
 export async function enableLiveMode() {
-
   console.warn(
     'Live mode is temporarily unavailable.'
   )
@@ -760,7 +779,6 @@ export async function enableLiveMode() {
 // =====================================
 
 export function startMonitoring() {
-
   const user = auth.currentUser
 
   if (!user) return
@@ -775,17 +793,17 @@ export function startMonitoring() {
 
   startFirebaseAlertListener()
 
-  // Receive physical LED status.
-
   void refreshLedStatus()
 
   ledPollTimer = setInterval(() => {
-
     void refreshLedStatus()
-
   }, LED_POLL_INTERVAL)
 
   void syncSimulationToFirebase()
+
+  driverHeartbeatTimer = setInterval(() => {
+    void syncSimulationToFirebase()
+  }, DRIVER_HEARTBEAT_INTERVAL)
 }
 
 // =====================================
@@ -793,13 +811,16 @@ export function startMonitoring() {
 // =====================================
 
 export function stopMonitoring() {
-
   sessionVersion += 1
 
   if (ledPollTimer !== null) {
-
     clearInterval(ledPollTimer)
     ledPollTimer = null
+  }
+
+  if (driverHeartbeatTimer !== null) {
+    clearInterval(driverHeartbeatTimer)
+    driverHeartbeatTimer = null
   }
 
   ledStatus.value = emptyLedStatus()
@@ -807,7 +828,6 @@ export function stopMonitoring() {
   ledControlError.value = ''
 
   if (unsubscribeAlertHistory) {
-
     unsubscribeAlertHistory()
     unsubscribeAlertHistory = null
   }
@@ -850,7 +870,6 @@ export function stopMonitoring() {
 // =====================================
 
 export function updateLocation() {
-
   if (!hasActiveSession()) return
 
   gpsBusy.value = false
